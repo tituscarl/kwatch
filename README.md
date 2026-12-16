@@ -41,6 +41,17 @@ make build
 
 The binary will be at `./bin/kwatch`.
 
+### Updating
+
+```bash
+kwatch update
+
+# Reinstall even if already on the latest version
+kwatch update --force
+```
+
+kwatch checks for newer releases automatically in the background and shows a notice in the header when an update is available. Set `KWATCH_NO_UPDATE_CHECK=1` to disable the check.
+
 ## Usage
 
 ```bash
@@ -64,6 +75,9 @@ kwatch --refresh 10
 
 # Set color theme
 kwatch --theme everforest
+
+# Update to the latest version
+kwatch update
 ```
 
 ## Keyboard shortcuts
