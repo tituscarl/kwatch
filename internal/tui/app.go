@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/tituscarl/kwatch/internal/k8s"
+	"github.com/tituscarl/kwatch/internal/update"
 )
 
 // Messages
@@ -19,6 +20,7 @@ type MetricsUpdatedMsg struct{ Metrics map[string]k8s.PodMetrics }
 type TickMsg time.Time
 type ErrorMsg struct{ Err error }
 type LogsRefreshMsg struct{}
+type UpdateAvailableMsg struct{ Latest string }
 
 const (
 	tabOverview = iota
@@ -34,6 +36,8 @@ type App struct {
 	namespace       string
 	allNamespaces   bool
 	refreshInterval time.Duration
+	version         string
+	checkUpdate     func(context.Context, string) (string, error)
 
 	activeTab      int
 	header         HeaderModel
@@ -76,6 +80,8 @@ func NewApp(client *k8s.Client, namespace string, allNS bool, refresh time.Durat
 		namespace:       namespace,
 		allNamespaces:   allNS,
 		refreshInterval: refresh,
+		version:         version,
+		checkUpdate:     update.CheckLatest,
 		header:          NewHeaderModel(info, namespace, allNS, version),
 		overview:        NewOverviewModel(metricsAvail),
 		pods:            NewPodsModel(allNS, metricsAvail),
@@ -98,7 +104,13 @@ func (a *App) Init() tea.Cmd {
 		a.fetchEvents(),
 		a.fetchMetrics(),
 		a.tickCmd(),
+		a.checkForUpdate(),
 	)
+}
+
+// LatestVersion returns the newer release tag discovered during this session, or "".
+func (a *App) LatestVersion() string {
+	return a.header.latestVersion
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -403,6 +415,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.showLogs && !a.logs.following {
 			cmds = append(cmds, a.fetchLogs())
 		}
+
+	case UpdateAvailableMsg:
+		a.header.latestVersion = msg.Latest
 
 	case ErrorMsg:
 		a.err = msg.Err
@@ -755,4 +770,21 @@ func (a *App) tickCmd() tea.Cmd {
 	return tea.Tick(a.refreshInterval, func(t time.Time) tea.Msg {
 		return TickMsg(t)
 	})
+}
+
+func (a *App) checkForUpdate() tea.Cmd {
+	if a.checkUpdate == nil || !update.IsValidVersion(a.version) {
+		return nil
+	}
+	checkFn := a.checkUpdate
+	version := a.version
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		latest, err := checkFn(ctx, version)
+		if err != nil || latest == "" {
+			return nil
+		}
+		return UpdateAvailableMsg{Latest: latest}
+	}
 }

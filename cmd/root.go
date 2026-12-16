@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tituscarl/kwatch/internal/k8s"
 	"github.com/tituscarl/kwatch/internal/tui"
+	"github.com/tituscarl/kwatch/internal/update"
 )
 
 var Version = "dev"
@@ -37,6 +38,7 @@ var rootCmd = &cobra.Command{
 	Use:   "kwatch",
 	Short: "A terminal UI for monitoring Kubernetes services",
 	Long:  "kwatch provides a rich terminal interface to monitor pods, deployments, and events on your Kubernetes cluster.",
+	Args:  cobra.NoArgs,
 	RunE:  run,
 }
 
@@ -93,6 +95,11 @@ func run(cmd *cobra.Command, args []string) error {
 
 	if _, err := p.Run(); err != nil {
 		return fmt.Errorf("error running kwatch: %w", err)
+	}
+
+	if latest := app.LatestVersion(); latest != "" {
+		fmt.Fprintf(os.Stderr, "A new version of kwatch is available: %s -> %s\n", Version, latest)
+		fmt.Fprintf(os.Stderr, "Update with: %s\n", update.UpdateCmd)
 	}
 
 	return nil
