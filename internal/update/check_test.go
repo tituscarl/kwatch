@@ -60,75 +60,118 @@ func TestIsNewer(t *testing.T) {
 	}
 }
 
-func TestCheckerProxyAndCache(t *testing.T) {
+func TestCheckerGitHubTagsAndCache(t *testing.T) {
 	var hits atomic.Int32
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			hits.Add(1)
-			return jsonResponse(http.StatusOK, `{"Version":"v0.1.32","Time":"2026-12-16T00:00:00Z"}`), nil
+			return jsonResponse(http.StatusOK, `[
+				{"ref":"refs/tags/v0.1.9"},
+				{"ref":"refs/tags/v0.1.31"},
+				{"ref":"refs/tags/v0.1.33"},
+				{"ref":"refs/tags/v0.2.0-rc.1"},
+				{"ref":"refs/tags/not-semver"}
+			]`), nil
 		}),
 	}
 
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	cachePath := filepath.Join(t.TempDir(), "update-check.json")
 	checker := &Checker{
-		ProxyURL:   "https://proxy.example.test/@latest",
-		CachePath:  cachePath,
-		CacheTTL:   time.Hour,
-		HTTPClient: client,
-		Now:        func() time.Time { return now },
+		GitHubTagsURL: "https://api.github.example.test/git/matching-refs/tags",
+		CachePath:     cachePath,
+		CacheTTL:      15 * time.Minute,
+		HTTPClient:    client,
+		Now:           func() time.Time { return now },
 	}
 
-	// First call fetches from proxy and caches.
-	latest, err := checker.Check(context.Background(), "v0.1.31")
+	// First call fetches from GitHub tags, picks highest stable semver (ignoring rc), and caches.
+	latest, err := checker.Check(context.Background(), "v0.1.32")
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
 	}
-	if latest != "v0.1.32" {
-		t.Fatalf("got latest %q, want v0.1.32", latest)
+	if latest != "v0.1.33" {
+		t.Fatalf("got latest %q, want v0.1.33", latest)
 	}
 	if hits.Load() != 1 {
-		t.Fatalf("got %d proxy hits, want 1", hits.Load())
+		t.Fatalf("got %d hits, want 1", hits.Load())
 	}
 
 	// Second call within TTL uses cache without another HTTP request.
-	now = now.Add(30 * time.Minute)
-	latest, err = checker.Check(context.Background(), "v0.1.31")
-	if err != nil || latest != "v0.1.32" {
-		t.Fatalf("cached Check = (%q, %v), want (v0.1.32, nil)", latest, err)
+	now = now.Add(5 * time.Minute)
+	latest, err = checker.Check(context.Background(), "v0.1.32")
+	if err != nil || latest != "v0.1.33" {
+		t.Fatalf("cached Check = (%q, %v), want (v0.1.33, nil)", latest, err)
 	}
 	if hits.Load() != 1 {
-		t.Fatalf("expected cache hit, got %d proxy hits", hits.Load())
+		t.Fatalf("expected cache hit, got %d hits", hits.Load())
 	}
 
-	// Once the user upgrades to v0.1.32, the cached entry no longer triggers a notice.
-	latest, err = checker.Check(context.Background(), "v0.1.32")
+	// Once the user upgrades to v0.1.33, the cached entry no longer triggers a notice.
+	latest, err = checker.Check(context.Background(), "v0.1.33")
 	if err != nil || latest != "" {
 		t.Fatalf("after upgrade Check = (%q, %v), want (\"\", nil)", latest, err)
 	}
 
 	// After TTL expires, fetches again.
-	now = now.Add(time.Hour)
-	_, err = checker.Check(context.Background(), "v0.1.31")
+	now = now.Add(15 * time.Minute)
+	_, err = checker.Check(context.Background(), "v0.1.32")
 	if err != nil {
 		t.Fatalf("post-TTL Check failed: %v", err)
 	}
 	if hits.Load() != 2 {
-		t.Fatalf("got %d proxy hits after TTL expiry, want 2", hits.Load())
+		t.Fatalf("got %d hits after TTL expiry, want 2", hits.Load())
 	}
 }
 
-func TestCheckerFallsBackToGitHub(t *testing.T) {
+func TestCheckerInvalidatesCacheOlderThanCurrentVersion(t *testing.T) {
+	var hits atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return jsonResponse(http.StatusOK, `[{"ref":"refs/tags/v0.1.33"}]`), nil
+		}),
+	}
+
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(t.TempDir(), "update-check.json")
+	checker := &Checker{
+		GitHubTagsURL: "https://api.github.example.test/git/matching-refs/tags",
+		CachePath:     cachePath,
+		CacheTTL:      15 * time.Minute,
+		HTTPClient:    client,
+		Now:           func() time.Time { return now },
+	}
+
+	// Simulate a stale cache entry (v0.1.31) from before the user ran v0.1.32.
+	checker.writeCache(cacheEntry{
+		LatestVersion: "v0.1.31",
+		CheckedAt:     now.Add(-2 * time.Minute),
+	})
+
+	latest, err := checker.Check(context.Background(), "v0.1.32")
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if latest != "v0.1.33" {
+		t.Fatalf("got %q, want v0.1.33", latest)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected stale cache to be bypassed, got %d hits", hits.Load())
+	}
+}
+
+func TestCheckerFallsBackToProxy(t *testing.T) {
+	ghURL := "https://api.github.example.test/git/matching-refs/tags"
 	proxyURL := "https://proxy.example.test/@latest"
-	ghURL := "https://api.github.example.test/releases/latest"
 
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.String() {
-			case proxyURL:
-				return jsonResponse(http.StatusServiceUnavailable, `{}`), nil
 			case ghURL:
-				return jsonResponse(http.StatusOK, `{"tag_name":"v0.2.0"}`), nil
+				return jsonResponse(http.StatusForbidden, `{"message":"rate limit exceeded"}`), nil
+			case proxyURL:
+				return jsonResponse(http.StatusOK, `{"Version":"v0.2.0"}`), nil
 			default:
 				t.Fatalf("unexpected request URL: %s", r.URL.String())
 				return nil, nil
@@ -137,10 +180,10 @@ func TestCheckerFallsBackToGitHub(t *testing.T) {
 	}
 
 	checker := &Checker{
-		ProxyURL:   proxyURL,
-		GitHubURL:  ghURL,
-		CachePath:  filepath.Join(t.TempDir(), "update-check.json"),
-		HTTPClient: client,
+		GitHubTagsURL: ghURL,
+		ProxyURL:      proxyURL,
+		CachePath:     filepath.Join(t.TempDir(), "update-check.json"),
+		HTTPClient:    client,
 	}
 
 	latest, err := checker.Check(context.Background(), "v0.1.31")
@@ -157,13 +200,13 @@ func TestCheckerSkipsDevVersion(t *testing.T) {
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			hits.Add(1)
-			return jsonResponse(http.StatusOK, `{"Version":"v0.1.32"}`), nil
+			return jsonResponse(http.StatusOK, `[{"ref":"refs/tags/v0.1.33"}]`), nil
 		}),
 	}
 
 	checker := &Checker{
-		ProxyURL:   "https://proxy.example.test/@latest",
-		HTTPClient: client,
+		GitHubTagsURL: "https://api.github.example.test/git/matching-refs/tags",
+		HTTPClient:    client,
 	}
 
 	latest, err := checker.Check(context.Background(), "dev")
@@ -189,19 +232,19 @@ func TestCheckerFetchLatestBypassesCache(t *testing.T) {
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			n := hits.Add(1)
 			if n == 1 {
-				return jsonResponse(http.StatusOK, `{"Version":"v0.1.31"}`), nil
+				return jsonResponse(http.StatusOK, `[{"ref":"refs/tags/v0.1.31"}]`), nil
 			}
-			return jsonResponse(http.StatusOK, `{"Version":"v0.1.32"}`), nil
+			return jsonResponse(http.StatusOK, `[{"ref":"refs/tags/v0.1.32"}]`), nil
 		}),
 	}
 
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	checker := &Checker{
-		ProxyURL:   "https://proxy.example.test/@latest",
-		CachePath:  filepath.Join(t.TempDir(), "update-check.json"),
-		CacheTTL:   time.Hour,
-		HTTPClient: client,
-		Now:        func() time.Time { return now },
+		GitHubTagsURL: "https://api.github.example.test/git/matching-refs/tags",
+		CachePath:     filepath.Join(t.TempDir(), "update-check.json"),
+		CacheTTL:      15 * time.Minute,
+		HTTPClient:    client,
+		Now:           func() time.Time { return now },
 	}
 
 	// Populate cache with v0.1.31.

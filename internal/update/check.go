@@ -24,24 +24,24 @@ const (
 	// UpdateCmd is the built-in CLI subcommand to upgrade kwatch.
 	UpdateCmd = "kwatch update"
 
-	defaultProxyURL  = "https://proxy.golang.org/" + ModulePath + "/@latest"
-	defaultGitHubURL = "https://api.github.com/repos/tituscarl/kwatch/releases/latest"
+	defaultGitHubTagsURL = "https://api.github.com/repos/tituscarl/kwatch/git/matching-refs/tags"
+	defaultProxyURL      = "https://proxy.golang.org/" + ModulePath + "/@latest"
 
-	defaultCacheTTL = time.Hour
+	defaultCacheTTL = 15 * time.Minute
 	defaultTimeout  = 10 * time.Second
-	maxResponseSize = 64 * 1024
+	maxResponseSize = 512 * 1024
 
 	disableEnvVar = "KWATCH_NO_UPDATE_CHECK"
 )
 
 // Checker queries remote registries for newer kwatch releases, caching results on disk.
 type Checker struct {
-	ProxyURL   string
-	GitHubURL  string
-	CachePath  string
-	CacheTTL   time.Duration
-	HTTPClient *http.Client
-	Now        func() time.Time
+	GitHubTagsURL string
+	ProxyURL      string
+	CachePath     string
+	CacheTTL      time.Duration
+	HTTPClient    *http.Client
+	Now           func() time.Time
 }
 
 type cacheEntry struct {
@@ -56,12 +56,12 @@ func DefaultChecker() *Checker {
 		cachePath = filepath.Join(dir, "kwatch", "update-check.json")
 	}
 	return &Checker{
-		ProxyURL:   defaultProxyURL,
-		GitHubURL:  defaultGitHubURL,
-		CachePath:  cachePath,
-		CacheTTL:   defaultCacheTTL,
-		HTTPClient: &http.Client{Timeout: defaultTimeout},
-		Now:        time.Now,
+		GitHubTagsURL: defaultGitHubTagsURL,
+		ProxyURL:      defaultProxyURL,
+		CachePath:     cachePath,
+		CacheTTL:      defaultCacheTTL,
+		HTTPClient:    &http.Client{Timeout: defaultTimeout},
+		Now:           time.Now,
 	}
 }
 
@@ -127,7 +127,9 @@ func (c *Checker) Check(ctx context.Context, currentVersion string) (string, err
 		ttl = defaultCacheTTL
 	}
 
-	if cached, ok := c.readCache(now, ttl); ok {
+	// Ignore a cached value that is older than the currently running binary,
+	// since that proves the cache predates at least one newer release.
+	if cached, ok := c.readCache(now, ttl); ok && !IsNewer(cached, currentVersion) {
 		if IsNewer(currentVersion, cached) {
 			return cached, nil
 		}
@@ -152,16 +154,16 @@ func (c *Checker) fetchLatest(ctx context.Context, currentVersion string) (strin
 	}
 
 	var firstErr error
-	if c.ProxyURL != "" {
-		v, err := fetchProxyVersion(ctx, client, c.ProxyURL, currentVersion)
+	if c.GitHubTagsURL != "" {
+		v, err := fetchGitHubTagsVersion(ctx, client, c.GitHubTagsURL, currentVersion)
 		if err == nil && v != "" {
 			return v, nil
 		}
 		firstErr = err
 	}
 
-	if c.GitHubURL != "" {
-		v, err := fetchGitHubVersion(ctx, client, c.GitHubURL, currentVersion)
+	if c.ProxyURL != "" {
+		v, err := fetchProxyVersion(ctx, client, c.ProxyURL, currentVersion)
 		if err == nil && v != "" {
 			return v, nil
 		}
@@ -174,6 +176,45 @@ func (c *Checker) fetchLatest(ctx context.Context, currentVersion string) (strin
 		return "", firstErr
 	}
 	return "", errors.New("no update endpoints configured")
+}
+
+func fetchGitHubTagsVersion(ctx context.Context, client *http.Client, url, currentVersion string) (string, error) {
+	body, err := doGet(ctx, client, url, currentVersion)
+	if err != nil {
+		return "", err
+	}
+	var refs []struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.Unmarshal(body, &refs); err != nil {
+		return "", err
+	}
+
+	cur, curOK := parseSemver(currentVersion)
+	allowPre := curOK && cur.pre != ""
+
+	var bestRaw string
+	var bestSem semver
+	found := false
+	for _, item := range refs {
+		tag := strings.TrimPrefix(item.Ref, "refs/tags/")
+		sv, ok := parseSemver(tag)
+		if !ok {
+			continue
+		}
+		if sv.pre != "" && !allowPre {
+			continue
+		}
+		if !found || compareSemver(sv, bestSem) > 0 {
+			bestRaw = tag
+			bestSem = sv
+			found = true
+		}
+	}
+	if !found {
+		return "", errors.New("no valid semver tags in GitHub response")
+	}
+	return bestRaw, nil
 }
 
 func fetchProxyVersion(ctx context.Context, client *http.Client, url, currentVersion string) (string, error) {
@@ -191,23 +232,6 @@ func fetchProxyVersion(ctx context.Context, client *http.Client, url, currentVer
 		return "", errors.New("empty version in proxy response")
 	}
 	return payload.Version, nil
-}
-
-func fetchGitHubVersion(ctx context.Context, client *http.Client, url, currentVersion string) (string, error) {
-	body, err := doGet(ctx, client, url, currentVersion)
-	if err != nil {
-		return "", err
-	}
-	var payload struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", err
-	}
-	if payload.TagName == "" {
-		return "", errors.New("empty tag_name in GitHub response")
-	}
-	return payload.TagName, nil
 }
 
 func doGet(ctx context.Context, client *http.Client, url, currentVersion string) ([]byte, error) {
